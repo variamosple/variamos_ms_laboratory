@@ -24,7 +24,7 @@ import { setNotificationGateway } from "../Domain/Notifications/NotificationGate
 import { RunExecutor, RunExecutorOptions, setRunExecutor } from "../DataProviders/execution/RunExecutor";
 import RunRepository from "../DataProviders/repository/Laboratory/RunRepository";
 import SemanticTranslatorReasoningGateway from "../DataProviders/reasoning/SemanticTranslatorReasoningGateway";
-import { ok, projects, startStub } from "../test-support/semanticTranslatorStub";
+import { TIME_LIMIT_MESSAGE, cutShort, timeLimit, ok, projects, startStub } from "../test-support/semanticTranslatorStub";
 import { unzip } from "../Domain/Results/zip";
 
 const SCHEMA = Config.DB.SCHEMA;
@@ -500,6 +500,52 @@ describe("roadmap Q5: a run through the semantic translator (local stand-in of /
     } finally {
       await stub.close();
     }
+  });
+
+  test("the time limit of the translator ends the run as Failed (resource limit), in one attempt", async () => {
+    const stub = await startStub(() => timeLimit());
+    try {
+      setReasoningGateway(new SemanticTranslatorReasoningGateway({ url: stub.url }));
+      const experiment = await readyExperiment({ scenarios: [{ name: "Z3", modelIds: [MODEL_ID], solverConfigs: { z3: z3Unpinned } }] });
+      const run = await runToEnd(experiment.id);
+
+      const message = `Failed (resource limit): semantic_translator: ${TIME_LIMIT_MESSAGE}`;
+      expect(run.status).toBe("failed");
+      expect(run.scenarioRuns[0]).toMatchObject({ status: "failed", attempts: 1, error: message, metrics: [{ value: null, reason: `The scenario run failed: ${message}` }] });
+      expect(run.scenarioRuns[0].attemptLog).toMatchObject([{ outcome: "resource_limit", error: message }]);
+      expect(stub.received).toHaveLength(1);
+    } finally {
+      await stub.close();
+    }
+  });
+
+  test("a list cut short is stored as a lower bound, without a metric value", async () => {
+    const stub = await startStub((body) => (body.data.query.operation === "nsolve" ? cutShort(projects(8)) : ok(true)));
+    try {
+      setReasoningGateway(new SemanticTranslatorReasoningGateway({ url: stub.url }));
+      const experiment = await readyExperiment({ scenarios: [{ name: "Z3", modelIds: [MODEL_ID], solverConfigs: { z3: { ...z3Unpinned, mode: "enumeration" } } }] });
+      const run = await runToEnd(experiment.id);
+
+      expect(run.status).toBe("completed");
+      expect(run.scenarioRuns[0].result).toMatchObject({ complete: false, productsAtLeast: 8, configurationsAtLeast: 8 });
+      expect(run.scenarioRuns[0].metrics).toMatchObject([{ value: null, reason: "Only a lower bound is known: at least 8 products." }]);
+    } finally {
+      await stub.close();
+    }
+  });
+
+  test("settings above the limits of the translator are refused at Ready, with the range", async () => {
+    setReasoningGateway(new SemanticTranslatorReasoningGateway({ url: "http://127.0.0.1:9/query" }));
+    const created = await as(ALICE).post("/experiments", {
+      name: "Above the limits", projectId: PROJECT, metrics: [metricId],
+      scenarios: [{ name: "Z3", modelIds: [MODEL_ID], solverConfigs: { z3: { ...z3Unpinned, timeOut: 3600, maxSolutions: 100000 } } }],
+    });
+    const refused = await as(ALICE).put(`/experiments/${created.body.id}/ready`);
+    expect(refused.status).toBe(400);
+    expect(refused.body.details).toEqual([
+      expect.stringMatching(/time out \(seconds\) .* between 1 and 180\.$/),
+      expect.stringMatching(/maximum solutions .* between 1 and 1000\.$/),
+    ]);
   });
 
   // LAB-RUN-01: a configuration the translator cannot take is refused before anything is sent

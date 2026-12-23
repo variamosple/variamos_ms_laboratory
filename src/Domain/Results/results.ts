@@ -181,8 +181,11 @@ const median = (values: number[]) => {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 
+/** What a solver answered, to compare solvers; null when there is nothing to compare. */
 const answerOf = (result: unknown) => {
   const r = result as any;
+  // Cut short by the time limit: how far the solver went, not its answer
+  if (r?.complete === false && r.configurationsAtLeast !== undefined) return null;
   return r && typeof r === "object" ? JSON.stringify({ satisfiable: r.satisfiable, configurations: r.configurations }) : null;
 };
 
@@ -211,7 +214,7 @@ export function benchmark(runs: RunView[]): SolverBenchmark[] {
     const completed = mine.filter(({ s }) => s.status === "completed");
     const failed = mine.filter(({ s }) => s.status === "failed").length;
     const times = completed.map(({ s }) => responseTimeMs(s)).filter((t): t is number => t !== null);
-    const comparable = completed.filter(({ run, s }) => (majority.get(`${run.id}/${s.scenarioId}`)?.solvers ?? 0) >= 2);
+    const comparable = completed.filter(({ run, s }) => answerOf(s.result) !== null && (majority.get(`${run.id}/${s.scenarioId}`)?.solvers ?? 0) >= 2);
     const agreeing = comparable.filter(({ run, s }) => majority.get(`${run.id}/${s.scenarioId}`)!.answer === answerOf(s.result));
 
     return {
