@@ -1,7 +1,6 @@
 import fs from "fs";
 import path from "path";
 import { Sequelize } from "sequelize";
-import sequelize from "./VariamosORM";
 import { migrate } from "./migrate";
 import { Config } from "../../Config";
 
@@ -16,6 +15,14 @@ const ACCOUNT_PASSWORD = "local_test_only";
 const OWNED_SCHEMA = "variamos_laboratory_owned";
 const MISSING_SCHEMA = "variamos_laboratory_missing";
 
+// This suite creates roles, so it connects as the administrator of the test database (dbSetup.js),
+// not as the service
+const sequelize = new Sequelize(Config.DB.DATABASE, "lab_test", "local_test_only", {
+  host: Config.DB.HOST,
+  port: Number(Config.DB.PORT),
+  dialect: "postgres",
+  logging: false,
+});
 let account: Sequelize;
 
 async function dropRoles() {

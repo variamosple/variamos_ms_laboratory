@@ -125,17 +125,16 @@ export default class RunRepository {
         throw new ValidationError("The experiment cannot run.", [...new Set(problems)]);
       }
 
+      // Not findOrCreate: it creates a temporary function, a right the service does not have in production
       for (const model of pinned) {
-        await OrmModelSnapshot.findOrCreate({
-          where: { hash: model.modelSnapshotHash! },
-          defaults: { hash: model.modelSnapshotHash!, modelId: model.modelId, languageId: model.modelLanguageId ?? null, snapshot: model.modelSnapshot },
-          transaction,
-        });
-        await OrmSemanticsSnapshot.findOrCreate({
-          where: { hash: model.semanticsHash! },
-          defaults: { hash: model.semanticsHash!, languageId: model.modelLanguageId!, snapshot: model.semanticsSnapshot },
-          transaction,
-        });
+        await OrmModelSnapshot.bulkCreate(
+          [{ hash: model.modelSnapshotHash!, modelId: model.modelId, languageId: model.modelLanguageId ?? null, snapshot: model.modelSnapshot }],
+          { ignoreDuplicates: true, transaction }
+        );
+        await OrmSemanticsSnapshot.bulkCreate(
+          [{ hash: model.semanticsHash!, languageId: model.modelLanguageId!, snapshot: model.semanticsSnapshot }],
+          { ignoreDuplicates: true, transaction }
+        );
       }
 
       const provenance: RunProvenance = {
@@ -506,7 +505,7 @@ export default class RunRepository {
     });
     const sha256 = sha256Hex(file);
     // Two requests at once: the first one stored wins, both serve the same bytes
-    await OrmRunPackage.findOrCreate({ where: { runId }, defaults: { runId, file, sha256 } });
+    await OrmRunPackage.bulkCreate([{ runId, file, sha256 }], { ignoreDuplicates: true });
     return this.storedPackage(runId);
   }
 
