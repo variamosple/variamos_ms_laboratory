@@ -77,6 +77,10 @@ npm run test:db      # integration tests against that database (*.db.test.ts), r
 npm run db:test:down
 ```
 
+The integration tests connect with an account that has the rights of the service in production
+(`test-support/dbSetup.js`): not a superuser, and no right to create temporary objects, which `findOrCreate` of
+Sequelize needs.
+
 `.github/workflows/ci.yml` runs the build and both suites.
 
 ## Experiment lifecycle

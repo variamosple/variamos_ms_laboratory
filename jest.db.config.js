@@ -4,6 +4,7 @@ module.exports = {
   testEnvironment: "node",
   roots: ["<rootDir>/src"],
   testMatch: ["**/*.db.test.ts"],
+  globalSetup: "<rootDir>/test-support/dbSetup.js",
   setupFiles: ["<rootDir>/test-support/dbEnv.js"],
   clearMocks: true,
 };
