@@ -21,7 +21,8 @@ export interface ReasoningJobStatus {
   /** 0 to 1, when the Reasoning module reports it. */
   progress?: number;
   result?: unknown;
-  error?: { message: string; transient: boolean };
+  /** resourceLimit: a time limit stopped the job (LAB-R-05); the same job would stop there again. */
+  error?: { message: string; transient: boolean; resourceLimit?: boolean };
 }
 
 /** A failure worth trying again: network timeout, solver temporarily unavailable (LAB-RUN-06). */
@@ -29,5 +30,13 @@ export class TransientReasoningError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "TransientReasoningError";
+  }
+}
+
+/** A time limit passed before the answer: the run fails with 'resource limit' (LAB-R-05), without retry. */
+export class ResourceLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResourceLimitError";
   }
 }

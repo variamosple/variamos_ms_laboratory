@@ -109,8 +109,13 @@ export function computeMetrics(metrics: MetricDefinition[], inputs: MetricInputs
     simulated: fromReasoning && simulatedAnswer,
   });
   const none = (metricId: string, reason: string): MetricValue => ({ metricId, value: null, reason, inputs: {}, simulated: false });
-  const missing = (metricId: string, field: string) =>
-    none(metricId, `The Reasoning module did not return '${field}' for this scenario.`);
+  const missing = (metricId: string, field: string) => {
+    // A count that stopped early (maxSolutions, time limit) is no exact value
+    const atLeast = numberFrom(inputs.result, `${field}AtLeast`);
+    return none(metricId, atLeast === undefined
+      ? `The Reasoning module did not return '${field}' for this scenario.`
+      : `Only a lower bound is known: at least ${atLeast} ${field}.`);
+  };
 
   return metrics.map((metric) => {
     const id = metric.id;

@@ -218,8 +218,11 @@ export class RunExecutor {
             if (await transientFailure(message, jobId)) break;
             return;
           }
-          await this.runs.recordAttempt(scenarioRun.id, attempt, jobId, "failed", message, startedAt);
-          await failed(scenarioRun.id, message);
+          // LAB-R-05: stopped by a time limit of the Reasoning module, as by the limit of the Laboratory above
+          const limited = status.error?.resourceLimit === true;
+          const reason = limited ? `Failed (resource limit): ${message}` : message;
+          await this.runs.recordAttempt(scenarioRun.id, attempt, jobId, limited ? "resource_limit" : "failed", reason, startedAt);
+          await failed(scenarioRun.id, reason);
           return;
         }
 

@@ -49,7 +49,7 @@ The Laboratory never runs a solver itself (LAB-R-02): everything goes through `R
   translator (`variamosple/semantic_translator`), which translates the model and the semantics of its
   language into CLIF and calls the solver, as the VariaMos editor does. One scenario run is a few requests:
   `sat` (under the operational context, sent as the `Selected` property of the features), `nsolve` to count
-  products and configurations up to `maxSolutions` (beyond it only a lower bound is stored), and an
+  products and configurations up to `maxSolutions` (beyond it only a lower bound is stored, see below), and an
   iteration that tries to deselect each feature to find the required ones. Its limits: one model per
   scenario; no extra constraints; no optimization mode; an operational context only on features with a
   `Selected` property. Ready and the start of each run check them (`gatewayProblems`), so such a
@@ -59,7 +59,14 @@ The Laboratory never runs a solver itself (LAB-R-02): everything goes through `R
   the request it received (LAB-RUN-04). For the same reason a request is sent again (LAB-RUN-06) only when the
   translator did not receive it or refused it (connection refused, HTTP 429 or 503); after a proxy error
   (HTTP 502, 504), a lost connection or no answer within `timeOut`, the scenario run fails, since the
-  translator may still be running the request. Its tests run against a local stand-in of `/query`
+  translator may still be running the request. The translator bounds each request (`solver_limits.py`):
+  180 s of computation, 1000 solutions, and 32 MB for the solutions times the size of the request. So
+  `timeOut` is at most 180 s (the Laboratory then waits 30 s more for the answer) and `maxSolutions` at
+  most 1000, and fewer solutions are asked for a large model. Nothing found in time (HTTP 422, status
+  `timeout`) fails the scenario run with `resource limit` (LAB-R-05), without retry. A list cut short
+  (`complete: false`) completes it with `complete: false` and `productsAtLeast` or `configurationsAtLeast`
+  instead of a count, and a warning: the metrics that need the exact number have no value, and the solver
+  comparison leaves the answer out. Its tests run against a local stand-in of `/query`
   (`src/test-support/semanticTranslatorStub.ts`), never a real instance.
 
 The end of a run is sent to `NotificationGateway`, a mock until the VariaMos notification service is

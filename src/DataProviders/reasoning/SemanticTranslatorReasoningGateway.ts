@@ -1,19 +1,32 @@
 import { randomUUID } from "crypto";
 import { ReasoningGateway } from "../../Domain/Reasoning/ReasoningGateway";
-import { ReasoningJobRequest, ReasoningJobState, ReasoningJobStatus, TransientReasoningError } from "../../Domain/Reasoning/Entities/ReasoningJob";
+import { ReasoningJobRequest, ReasoningJobState, ReasoningJobStatus, ResourceLimitError, TransientReasoningError } from "../../Domain/Reasoning/Entities/ReasoningJob";
 import { SolverDescriptor, SolverParameter, UNPINNED_VERSION } from "../../Domain/Reasoning/Entities/SolverDescriptor";
 
 /** Laboratory solver ids and the targets of the semantic translator (TargetLang). */
 const TARGETS: Record<string, string> = { minizinc: "minizinc", "swi-prolog": "swi", z3: "z3" };
 
+/**
+ * Limits of the semantic translator for one request (solver_limits.py): the time it computes, the
+ * solutions an nsolve may ask for, and that number times the size of the request, since each solution
+ * carries a copy of the project. Past the time it answers 422, or a list marked incomplete; past the
+ * others it answers 400.
+ */
+const TRANSLATOR_SECONDS = 180;
+const TRANSLATOR_SOLUTIONS = 1000;
+const TRANSLATOR_SOLUTION_BYTES = 32 * 1024 * 1024;
+
+/** At the time limit, the translator still has to stop its solver and answer: 182.4 s measured. */
+const ANSWER_MARGIN_SECONDS = 30;
+
 const TIMEOUT: SolverParameter = {
   name: "timeOut",
   label: "Time out (seconds)",
   type: "integer",
-  default: 60,
+  default: TRANSLATOR_SECONDS,
   min: 1,
-  max: 3600,
-  description: "How long the Laboratory waits for each request to the semantic translator.",
+  max: TRANSLATOR_SECONDS,
+  description: `How long each request to the semantic translator may take; it stops computing at ${TRANSLATOR_SECONDS} s.`,
 };
 
 const MODE: SolverParameter = {
@@ -31,10 +44,10 @@ const MAX_SOLUTIONS: SolverParameter = {
   name: "maxSolutions",
   label: "Maximum solutions",
   type: "integer",
-  default: 1000,
+  default: TRANSLATOR_SOLUTIONS,
   min: 1,
-  max: 100000,
-  description: "Products are counted exactly up to this number; beyond it, the count is only a lower bound.",
+  max: TRANSLATOR_SOLUTIONS,
+  description: "Products are counted exactly up to this number, or fewer for a large model; beyond it, the count is only a lower bound.",
 };
 
 // The semantic translator does not report solver versions (open question to the team)
@@ -60,6 +73,7 @@ export interface TranslatorPlan {
   target: string;
   mode: "satisfiability" | "enumeration";
   maxSolutions: number;
+  /** How long the Laboratory waits for each answer. */
   timeoutMs: number;
   modelId: string;
   semantics: unknown;
@@ -130,12 +144,15 @@ export function planOf(request: ReasoningJobRequest): TranslatorPlan {
   model.id = model.id ?? pinned.modelId;
   const active = context?.activeFeatures ?? [];
   const inactive = context?.inactiveFeatures ?? [];
+  // At its own limit the translator answers why it stopped: the Laboratory waits for that answer
+  const timeOut = Number(parameters.timeOut ?? TIMEOUT.default);
+  const waitSeconds = timeOut < TRANSLATOR_SECONDS ? timeOut : TRANSLATOR_SECONDS + ANSWER_MARGIN_SECONDS;
 
   return {
     target,
     mode,
     maxSolutions: Number(parameters.maxSolutions ?? MAX_SOLUTIONS.default),
-    timeoutMs: Number(parameters.timeOut ?? TIMEOUT.default) * 1000,
+    timeoutMs: waitSeconds * 1000,
     modelId: String(model.id),
     semantics: pinned.semantics,
     model,
@@ -167,6 +184,10 @@ export function bodyOf(plan: TranslatorPlan, model: Model, query: TranslatorQuer
     },
   };
 }
+
+/** The most solutions the translator accepts to return for a request of this body. */
+export const solutionsAllowed = (body: unknown): number =>
+  Math.max(1, Math.min(TRANSLATOR_SOLUTIONS, Math.floor(TRANSLATOR_SOLUTION_BYTES / Buffer.byteLength(JSON.stringify(body)))));
 
 /** The answer to sat: a boolean. Anything else is an error, never "unsatisfiable". */
 export function satisfiableIn(content: unknown): boolean {
@@ -203,6 +224,16 @@ function connectionErrorCode(error: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
+/** The error of a translator answer outside 2xx ({"data": {"error", "status"}}), or null for anything else (an HTML page). */
+function translatorError(text: string): { message: string; status?: unknown } | null {
+  try {
+    const data = JSON.parse(text)?.data;
+    return typeof data?.error === "string" ? { message: data.error, status: data.status } : null;
+  } catch {
+    return null;
+  }
+}
+
 const errorDetail = (error: unknown) => {
   // Not instanceof Error: fetch may throw an error of another realm (the test environment does)
   const raw = (error as { message?: unknown })?.message;
@@ -219,7 +250,7 @@ interface Job {
   state: ReasoningJobState;
   progress: number;
   result?: unknown;
-  error?: { message: string; transient: boolean };
+  error?: ReasoningJobStatus["error"];
   controller: AbortController;
 }
 
@@ -299,14 +330,19 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
       statistics.push(answer.statistics ?? null);
       done += 1;
       job.progress = Math.min(done / steps, 0.99);
-      return answer.content;
+      return answer;
     };
     const sat: TranslatorQuery = { operation: "sat", solver: plan.target };
-    const nsolve: TranslatorQuery = { operation: "nsolve", solver: plan.target, operation_n: plan.maxSolutions };
+    const count = async (model: Model) => {
+      const nsolve: TranslatorQuery = { operation: "nsolve", solver: plan.target, operation_n: plan.maxSolutions };
+      const asked = Math.min(plan.maxSolutions, solutionsAllowed(bodyOf(plan, model, nsolve)));
+      const answer = await ask(model, { ...nsolve, operation_n: asked });
+      return { solutions: solutionsIn(answer.content), asked, complete: answer.complete };
+    };
 
     try {
       // Under the operational context when there is one (LAB-CF-04)
-      const satisfiable = satisfiableIn(await ask(plan.contextModel ?? plan.model, sat));
+      const satisfiable = satisfiableIn((await ask(plan.contextModel ?? plan.model, sat)).content);
       let modelSatisfiable = plan.contextModel ? undefined : satisfiable;
       const result: Record<string, unknown> = {
         simulated: false,
@@ -319,19 +355,27 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
 
       if (enumeration) {
         // Products of the model as pinned, then configurations under the operational context
-        const counted = (count: number, field: string) => {
-          if (count < plan.maxSolutions) result[field] = count;
-          else {
-            result[`${field}AtLeast`] = count;
-            warnings.push(`At least ${count} ${field}: only a lower bound is known; raise maxSolutions.`);
+        const counted = ({ solutions, asked, complete }: Awaited<ReturnType<typeof count>>, field: string) => {
+          if (complete && solutions < asked) {
+            result[field] = solutions;
+            return;
           }
+          result[`${field}AtLeast`] = solutions;
+          let why = "raise maxSolutions";
+          if (!complete) {
+            result.complete = false;
+            why = "semantic_translator reached its time limit before the end of the count";
+          } else if (asked < plan.maxSolutions) why = `semantic_translator returns at most ${asked} solutions for a model of this size`;
+          else if (asked === TRANSLATOR_SOLUTIONS) why = `semantic_translator returns at most ${asked} solutions`;
+          warnings.push(`At least ${solutions} ${field}: only a lower bound is known; ${why}.`);
         };
-        const products = solutionsIn(await ask(plan.model, nsolve));
-        modelSatisfiable = products > 0;
+        const products = await count(plan.model);
+        // Nothing found in a count cut short does not say that there is nothing
+        if (products.complete || products.solutions > 0) modelSatisfiable = products.solutions > 0;
         counted(products, "products");
         if (!plan.contextModel) counted(products, "configurations");
         else if (!satisfiable) result.configurations = 0;
-        else counted(solutionsIn(await ask(plan.contextModel, nsolve)), "configurations");
+        else counted(await count(plan.contextModel), "configurations");
       }
 
       // Required features: those that cannot be deselected, defined only for a model with products
@@ -341,12 +385,12 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
         .filter((type): type is string => Boolean(type)))];
       if (types.length === 0) warnings.push("No element has a \"Selected\" property: required features were not computed.");
       else {
-        if (modelSatisfiable === undefined) modelSatisfiable = satisfiableIn(await ask(plan.model, sat));
+        if (modelSatisfiable === undefined) modelSatisfiable = satisfiableIn((await ask(plan.model, sat)).content);
         if (!modelSatisfiable) warnings.push("The model has no valid configuration: required features are not defined.");
         else {
           try {
             const iteration: TranslatorQuery = { ...sat, iterate_over: [{ model_object: "element", relationship_element: null, object_type: types, with_value: 0 }] };
-            result.coreFeatures = coreFeaturesIn(await ask(plan.model, iteration));
+            result.coreFeatures = coreFeaturesIn((await ask(plan.model, iteration)).content);
           } catch (error) {
             if (job.controller.signal.aborted) throw error;
             warnings.push(`Required features were not computed: ${error instanceof Error ? error.message : String(error)}`);
@@ -361,7 +405,9 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
     } catch (error) {
       if (job.controller.signal.aborted) return; // cancelled: nobody reads this job any more
       const message = error instanceof Error ? error.message : String(error);
-      Object.assign(job, { state: "FAILED", error: { message, transient: error instanceof TransientReasoningError } });
+      const failure: Job["error"] = { message, transient: error instanceof TransientReasoningError };
+      if (error instanceof ResourceLimitError) failure.resourceLimit = true;
+      Object.assign(job, { state: "FAILED", error: failure });
     }
   }
 
@@ -371,7 +417,7 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
    * translator did not receive it, or refused it. When the request may have reached it, the translator may
    * still be running it, and sending it again could run the same solver job twice.
    */
-  private async post(body: unknown, timeoutMs: number, cancelled: AbortSignal): Promise<{ content: unknown; statistics?: unknown }> {
+  private async post(body: unknown, timeoutMs: number, cancelled: AbortSignal): Promise<{ content: unknown; statistics?: unknown; complete: boolean }> {
     // One signal for both ends of a request: the job cancelled, or no answer in time
     const controller = new AbortController();
     let timedOut = false;
@@ -383,7 +429,10 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
     cancelled.addEventListener("abort", onCancel);
     const interrupted = () => {
       if (cancelled.aborted) return new Error("Cancelled.");
-      if (timedOut) return new Error(`semantic_translator did not answer within ${timeoutMs / 1000} s (timeOut).`);
+      if (timedOut) {
+        const limit = timeoutMs > TRANSLATOR_SECONDS * 1000 ? `its time limit is ${TRANSLATOR_SECONDS} s` : "timeOut";
+        return new ResourceLimitError(`semantic_translator did not answer within ${timeoutMs / 1000} s (${limit}).`);
+      }
       return null;
     };
 
@@ -422,7 +471,13 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
     }
     // A proxy between the Laboratory and the translator gave up: the translator may have the request
     if (status === 502 || status === 504) throw outcomeUnknown(`a proxy answered HTTP ${status}`);
-    if (status < 200 || status >= 300) throw new Error(`semantic_translator answered HTTP ${status}: ${text.slice(0, 300)}`);
+    if (status < 200 || status >= 300) {
+      const refused = translatorError(text);
+      // Nothing found within its time limit: the same request would end the same way
+      if (status === 422 && refused?.status === "timeout") throw new ResourceLimitError(`semantic_translator: ${refused.message}`);
+      if (status === 400 && refused) throw new Error(`semantic_translator refused the request: ${refused.message}`);
+      throw new Error(`semantic_translator answered HTTP ${status}: ${refused?.message ?? text.slice(0, 300)}`);
+    }
 
     let answer: any;
     try {
@@ -433,6 +488,6 @@ export default class SemanticTranslatorReasoningGateway implements ReasoningGate
     // Errors of the translator come with HTTP 200
     if (answer?.data?.error !== undefined) throw new Error(`semantic_translator: ${answer.data.error}`);
     if (!answer?.data || !("content" in answer.data)) throw new Error(`semantic_translator: no content in the answer: ${text.slice(0, 300)}`);
-    return { content: answer.data.content, statistics: answer.statistics };
+    return { content: answer.data.content, statistics: answer.statistics, complete: answer.data.complete !== false };
   }
 }

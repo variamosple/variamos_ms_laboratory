@@ -35,6 +35,20 @@ describe("benchmark (LAB-MT-06)", () => {
     expect(only).toMatchObject({ scenarioRuns: 2, completed: 1, cancelled: 1, failed: 0, successRate: 1 });
   });
 
+  test("an answer cut short by the time limit is not compared with the others", () => {
+    const cut = scenarioRun("s1", "c", "completed", 0, 200);
+    const [a, b, c] = benchmark([
+      run("r1", [
+        scenarioRun("s1", "a", "completed", 4, 100),
+        scenarioRun("s1", "b", "completed", 4, 100),
+        { ...cut, result: { satisfiable: true, complete: false, configurationsAtLeast: 3 } },
+      ]),
+    ]);
+    expect(a).toMatchObject({ compared: 1, agreementRate: 1 });
+    expect(b).toMatchObject({ compared: 1, agreementRate: 1 });
+    expect(c).toMatchObject({ completed: 1, successRate: 1, compared: 0, agreementRate: null });
+  });
+
     test("a single solver has no agreement to measure", () => {
     const [only] = benchmark([run("r1", [scenarioRun("s1", "a", "completed", 4, 100)])]);
     expect(only).toMatchObject({ compared: 0, agreementRate: null });

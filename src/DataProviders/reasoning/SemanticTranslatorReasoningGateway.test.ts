@@ -1,7 +1,7 @@
-import SemanticTranslatorReasoningGateway, { UnsupportedJobError, planOf } from "./SemanticTranslatorReasoningGateway";
+import SemanticTranslatorReasoningGateway, { UnsupportedJobError, planOf, solutionsAllowed } from "./SemanticTranslatorReasoningGateway";
 import { ReasoningJobRequest, ReasoningJobStatus } from "../../Domain/Reasoning/Entities/ReasoningJob";
 import { computeMetrics, METRIC_IDS, MetricDefinition } from "../../Domain/Metrics/computeMetrics";
-import { Body, Stub, iteration, ok, projects, selectedModel, startStub, statistics } from "../../test-support/semanticTranslatorStub";
+import { Body, Stub, TIME_LIMIT_MESSAGE, cutShort, iteration, ok, projects, refused as refusedBy, selectedModel, startStub, statistics, timeLimit } from "../../test-support/semanticTranslatorStub";
 
 // Contract tests against a local stand-in of /query (test-support/semanticTranslatorStub.ts): no real instance is ever called
 const feature = (id: string, name: string, type = "ConcreteFeature") => ({
@@ -266,7 +266,7 @@ describe("failures, retries and cancellation (LAB-RUN-04, LAB-RUN-06)", () => {
     const gateway = new SemanticTranslatorReasoningGateway({ url: stub.url });
     const done = await settled(gateway, (await gateway.submit(requestOf({}, { timeOut: 1 }))).jobId);
 
-    expect(done).toMatchObject({ state: "FAILED", error: { message: "semantic_translator did not answer within 1 s (timeOut).", transient: false } });
+    expect(done).toMatchObject({ state: "FAILED", error: { message: "semantic_translator did not answer within 1 s (timeOut).", transient: false, resourceLimit: true } });
   });
 
   test("cancelling closes the request and forgets the job; the translator may still finish its own work", async () => {
@@ -281,6 +281,118 @@ describe("failures, retries and cancellation (LAB-RUN-04, LAB-RUN-06)", () => {
 
     expect(gateway.activeJobs()).toBe(0);
     expect(await gateway.status(jobId)).toMatchObject({ state: "FAILED", error: { message: "Unknown or cancelled job." } });
+  });
+});
+
+describe("limits of the translator: 180 s, 1000 solutions, 32 MB of solutions (solver_limits.py)", () => {
+  const run = async (request: ReasoningJobRequest) => {
+    const gateway = new SemanticTranslatorReasoningGateway({ url: stub!.url });
+    return settled(gateway, (await gateway.submit(request)).jobId);
+  };
+  const metric = (id: string): MetricDefinition => ({ id, code: null, name: id, unit: null, formula: null, requires: null });
+
+  test.each(["sat", "nsolve"])("nothing found in time by %s (HTTP 422): a resource limit, without retry nor raw JSON", async (operation) => {
+    stub = await startStub((body) => (body.data.query.operation === operation ? timeLimit() : ok(true)));
+    const done = await run(requestOf({}, { mode: "enumeration" }));
+
+    expect(done).toMatchObject({ state: "FAILED", error: { message: `semantic_translator: ${TIME_LIMIT_MESSAGE}`, transient: false, resourceLimit: true } });
+    expect(stub.received.filter((body) => body.data.query.operation === operation)).toHaveLength(1);
+  });
+
+  test("another HTTP 422 is not taken for the time limit", async () => {
+    stub = await startStub(() => ({ status: 422, json: { data: { error: "Unprocessable" } } }));
+    expect((await run(requestOf())).error).toEqual({ message: "semantic_translator answered HTTP 422: Unprocessable", transient: false });
+  });
+
+  test("only the iteration runs out of time: the other answers stay, with a readable warning", async () => {
+    stub = await startStub((body) => (body.data.query.iterate_over ? timeLimit() : ok(true)));
+    const done = await run(requestOf());
+
+    expect(done).toMatchObject({ state: "COMPLETED", result: { satisfiable: true } });
+    expect(done.result).not.toHaveProperty("coreFeatures");
+    expect((done.result as any).warnings).toEqual([`Required features were not computed: semantic_translator: ${TIME_LIMIT_MESSAGE}`]);
+  });
+
+  test("a list cut short (complete: false) is a lower bound, and no metric takes it for the exact number", async () => {
+    stub = await startStub((body) =>
+      body.data.query.iterate_over ? ok(iteration(body)) : body.data.query.operation === "nsolve" ? cutShort(projects(4)) : ok(true)
+    );
+    const request = requestOf({}, { mode: "enumeration", maxSolutions: 100 });
+    const done = await run(request);
+
+    expect(done).toMatchObject({ state: "COMPLETED", result: { complete: false, productsAtLeast: 4, configurationsAtLeast: 4, coreFeatures: 1 } });
+    expect(done.result).not.toHaveProperty("products");
+    expect(done.result).not.toHaveProperty("configurations");
+    expect((done.result as any).warnings[0]).toBe(
+      "At least 4 products: only a lower bound is known; semantic_translator reached its time limit before the end of the count."
+    );
+    const [products, variability] = computeMetrics([METRIC_IDS.numberOfProducts, METRIC_IDS.degreeOfVariability].map(metric), { models: request.models, result: done.result });
+    expect(products).toMatchObject({ value: null, reason: "Only a lower bound is known: at least 4 products." });
+    expect(variability).toMatchObject({ value: null, reason: "Only a lower bound is known: at least 4 products." });
+  });
+
+  test("only the count under the context is cut short: the products stay exact", async () => {
+    stub = await startStub((body) => {
+      if (body.data.query.iterate_over) return ok(iteration(body));
+      if (body.data.query.operation === "sat") return ok(true);
+      const forced = selectedModel(body).elements.some((element: any) => element.properties[0].value !== "Undefined");
+      return forced ? cutShort({ id: "one-project" }) : ok(projects(4));
+    });
+    const done = await run(requestOf({ operationalContext: { activeFeatures: ["GPS"], inactiveFeatures: [], extraConstraints: "" } }, { mode: "enumeration" }));
+
+    expect(done.result).toMatchObject({ complete: false, products: 4, configurationsAtLeast: 1 });
+    expect(done.result).not.toHaveProperty("configurations");
+  });
+
+  test("a complete answer is not marked", async () => {
+    stub = await startStub((body) =>
+      body.data.query.iterate_over ? ok(iteration(body)) : body.data.query.operation === "nsolve" ? ok(projects(4)) : ok(true)
+    );
+    const done = await run(requestOf({}, { mode: "enumeration" }));
+
+    expect(done.result).toMatchObject({ products: 4, configurations: 4, warnings: [] });
+    expect(done.result).not.toHaveProperty("complete");
+  });
+
+  test("a request refused with HTTP 400 fails with the reason of the translator, without retry", async () => {
+    stub = await startStub(() => refusedBy("operation_n must be at most 1000 (the request asks for 1001)"));
+    expect((await run(requestOf())).error).toEqual({
+      message: "semantic_translator refused the request: operation_n must be at most 1000 (the request asks for 1001)",
+      transient: false,
+    });
+  });
+
+  test("a large model: only as many solutions are asked as its size allows, and reaching them is a lower bound", async () => {
+    const sizeOf = (body: Body) => Buffer.byteLength(JSON.stringify(body));
+    stub = await startStub((body) => {
+      const { operation, operation_n } = body.data.query;
+      if (body.data.query.iterate_over) return ok(iteration(body));
+      if (operation === "sat") return ok(true);
+      return operation_n * sizeOf(body) > 32 * 1024 * 1024 ? refusedBy("too large") : ok(projects(operation_n));
+    });
+    // Two bytes per letter in UTF-8: the size counts bytes, as the translator does
+    const large = { ...SNAPSHOT, description: "é".repeat(100_000) };
+    const done = await run(requestOf({ models: [{ ...requestOf().models[0], snapshot: large }] }, { mode: "enumeration", maxSolutions: 1000 }));
+
+    const asked = stub.received[1].data.query.operation_n;
+    expect(asked).toBe(Math.floor((32 * 1024 * 1024) / sizeOf(stub.received[1])));
+    expect(done).toMatchObject({ state: "COMPLETED", result: { productsAtLeast: asked } });
+    expect(done.result).not.toHaveProperty("complete");
+    expect((done.result as any).warnings[0]).toBe(
+      `At least ${asked} products: only a lower bound is known; semantic_translator returns at most ${asked} solutions for a model of this size.`
+    );
+    expect(solutionsAllowed({})).toBe(1000);
+  });
+
+  test("the catalog offers no more than the translator accepts, and at 180 s the Laboratory waits for its answer", async () => {
+    for (const solver of await new SemanticTranslatorReasoningGateway({ url: "http://127.0.0.1:9/query" }).listSolvers()) {
+      const parameter = (name: string) => solver.parameters.find((candidate) => candidate.name === name);
+      expect(parameter("timeOut")).toMatchObject({ default: 180, max: 180 });
+      expect(parameter("maxSolutions")).toMatchObject({ default: 1000, max: 1000 });
+    }
+    expect(planOf(requestOf({}, { timeOut: 60 })).timeoutMs).toBe(60_000);
+    expect(planOf(requestOf({}, { timeOut: 180 })).timeoutMs).toBe(210_000);
+    expect(planOf(requestOf({}, { timeOut: undefined })).timeoutMs).toBe(210_000);
   });
 });
 

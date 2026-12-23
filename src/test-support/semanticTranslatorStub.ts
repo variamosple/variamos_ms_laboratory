@@ -7,7 +7,8 @@ import { AddressInfo } from "net";
  * checks a request the way old_request_handler/variamos/transform.py reads it,
  * and answers in the shapes of old_request_handler/request_handler.py:
  * sat -> a boolean; nsolve -> false, one project or a list of projects;
- * an iteration -> [variable, satisfiable] pairs; solver errors -> HTTP 200 with data.error.
+ * an iteration -> [variable, satisfiable] pairs; solver errors -> HTTP 200 with data.error;
+ * the time limit -> HTTP 422, or a list marked complete: false; too many solutions -> HTTP 400.
  */
 export const OPERATIONS = ["sat", "solve", "nsolve", "get_model", "get_code", "optimize"];
 const TARGETS = ["minizinc", "swi", "z3"];
@@ -98,6 +99,14 @@ export async function startStub(answer: (body: Body) => Answer): Promise<Stub> {
 export const projects = (count: number) => Array.from({ length: count }, (_, index) => ({ id: `solution-${index}` }));
 export const statistics = { total_time: 1000 };
 export const ok = (content: unknown): Answer => ({ json: { data: { content }, statistics } });
+
+/** Nothing found within the time limit (SolverTimeout in solver_limits.py). */
+export const TIME_LIMIT_MESSAGE =
+  "The solver did not finish within 180 s, the time limit of a request. Simplify the model or the query, or ask for fewer solutions.";
+export const timeLimit = (): Answer => ({ status: 422, json: { data: { error: TIME_LIMIT_MESSAGE, status: "timeout" } } });
+/** The solutions found before the time limit. */
+export const cutShort = (content: unknown): Answer => ({ json: { data: { content, complete: false, status: "timeout" }, statistics } });
+export const refused = (error: string): Answer => ({ status: 400, json: { data: { error } } });
 
 /** A feature model where only the root is required: the iteration finds it alone unsatisfiable. */
 export const iteration = (body: Body) =>
