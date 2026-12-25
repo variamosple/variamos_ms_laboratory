@@ -137,6 +137,7 @@ beforeAll(async () => {
     "010_collaboration.sql",
     "011_language_semantics.sql",
     "012_predefined_templates.sql",
+    "013_predefined_templates_time_out.sql",
   ]);
 });
 
@@ -644,7 +645,7 @@ describe("predefined templates and creation from a template (LAB-CF-05)", () => 
     for (const id of PREDEFINED) {
       const template = await as(NORA).get(`/experiments/${id}/detailed`);
       expect(template.status).toBe(200);
-      expect(template.body).toMatchObject({ isTemplate: true, projectId: null, version: 1, status: "draft" });
+      expect(template.body).toMatchObject({ isTemplate: true, projectId: null, version: 2, status: "draft" });
       expect(template.body.description).toBeTruthy();
       expect(template.body.metrics.length).toBeGreaterThan(0);
       expect(template.body.scenarios.length).toBeGreaterThan(0);
@@ -652,13 +653,29 @@ describe("predefined templates and creation from a template (LAB-CF-05)", () => 
         expect(scenario.models).toEqual([]);
         expect(Object.keys(scenario.solverConfigs).every((solver) => solverIds.includes(solver))).toBe(true);
       }
-      // Its first version is the configuration, as for an experiment created through the API
-      const v1 = await as(NORA).get(`/experiments/${id}/version/1`);
-      expect(v1.body.scenarios.map((s: any) => [s.id, s.name])).toEqual(template.body.scenarios.map((s: any) => [s.id, s.name]));
-      expect(v1.body.metrics.map((m: any) => m.id).sort()).toEqual(template.body.metrics.map((m: any) => m.id).sort());
+      // Its saved version is the configuration, as for an experiment created through the API
+      const saved = await as(NORA).get(`/experiments/${id}/version/2`);
+      const configuration = (e: any) => e.scenarios.map((s: any) => [s.id, s.name, s.solverConfigs, s.operationalContext ?? null]);
+      expect(configuration(saved.body)).toEqual(configuration(template.body));
+      expect(saved.body.metrics.map((m: any) => m.id).sort()).toEqual(template.body.metrics.map((m: any) => m.id).sort());
     }
     // Applied again, the migrations add nothing
     expect(await migrate()).toEqual([]);
+  });
+
+  test("their solvers get the time limit of the semantic translator, and version 1 keeps the settings it had", async () => {
+    // Per scenario, in order: the timeOut of each solver, and the settings that are not the timeOut
+    const settings = async (path: string) =>
+      (await as(NORA).get(path)).body.scenarios.map((s: any) =>
+        Object.entries(s.solverConfigs).sort(([a], [b]) => a.localeCompare(b)).map(([solver, { timeOut, ...others }]: any) => ({ solver, timeOut, others }))
+      );
+    const before = [[[60, 60, 60]], [[120]], [[60]], [[60], [60]], [[60, 60]]];
+    for (const [index, id] of PREDEFINED.entries()) {
+      const v1 = await settings(`/experiments/${id}/version/1`);
+      expect(v1.map((s: any) => s.map((c: any) => c.timeOut))).toEqual(before[index]);
+      const now = await settings(`/experiments/${id}/detailed`);
+      expect(now).toEqual(v1.map((s: any) => s.map((c: any) => ({ ...c, timeOut: 180 }))));
+    }
   });
 
   test("no one can change them through the API", async () => {
@@ -685,11 +702,11 @@ describe("predefined templates and creation from a template (LAB-CF-05)", () => 
     expect(created.body.metrics.map((m: any) => m.id).sort()).toEqual(template.metrics.map((m: any) => m.id).sort());
     expect(created.body.scenarios.some((s: any) => template.scenarios.some((source: any) => source.id === s.id))).toBe(false);
     const history = (await as(NORA).get(`/experiments/${created.body.id}/history`)).body;
-    expect(history.find((e: any) => e.eventType === "experiment_created").newValue.template).toEqual({ experimentId: template.id, version: 1 });
+    expect(history.find((e: any) => e.eventType === "experiment_created").newValue.template).toEqual({ experimentId: template.id, version: 2 });
 
     // The template is unchanged, and Nora got no right on it
     const after = await as(NORA).get(`/experiments/${template.id}/detailed`);
-    expect(after.body).toMatchObject({ version: 1, name: template.name, permissions: { read: true, write: false, execute: false, manage: false } });
+    expect(after.body).toMatchObject({ version: 2, name: template.name, permissions: { read: true, write: false, execute: false, manage: false } });
     expect(after.body.scenarios).toEqual(template.scenarios);
 
     // Without a template, no origin

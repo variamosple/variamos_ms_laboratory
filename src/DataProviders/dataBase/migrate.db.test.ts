@@ -123,6 +123,22 @@ describe("an account without CREATE on the database", () => {
   });
 });
 
+// As in the copy of the development kit, which records the migrations but leaves the experiments out
+test("the time limit of the predefined templates is applied to a database without them", async () => {
+  const LIMIT = "013_predefined_templates_time_out.sql";
+  await sequelize.query(`DROP SCHEMA IF EXISTS ${MISSING_SCHEMA} CASCADE`);
+  await migrate(sequelize, MISSING_SCHEMA);
+  await sequelize.query(`DROP TABLE ${MISSING_SCHEMA}.experiment_version, ${MISSING_SCHEMA}.scenario, ${MISSING_SCHEMA}.experiment CASCADE`);
+  await sequelize.query(`DELETE FROM ${MISSING_SCHEMA}.schema_migration WHERE id = '${LIMIT}'`);
+  for (const table of ["experiment", "scenario", "experiment_version"]) {
+    await sequelize.query(`CREATE TABLE ${MISSING_SCHEMA}.${table} (LIKE ${SCHEMA}.${table} INCLUDING ALL)`);
+  }
+
+  expect(await migrate(sequelize, MISSING_SCHEMA)).toEqual([LIMIT]);
+  const [versions] = await sequelize.query(`SELECT count(*)::int AS n FROM ${MISSING_SCHEMA}.experiment_version`);
+  expect(versions).toEqual([{ n: 0 }]);
+});
+
 test("an account with CREATE on the database creates the schema when it is missing", async () => {
   await sequelize.query(`DROP SCHEMA IF EXISTS ${MISSING_SCHEMA} CASCADE`);
   expect(await migrate(sequelize, MISSING_SCHEMA)).toHaveLength(MIGRATION_FILES);

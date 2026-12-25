@@ -115,9 +115,9 @@ leaves out the models the user cannot open, as it leaves out another user's priv
 `experiment_copied` event lists them (`modelsLeftOut`).
 
 Templates (LAB-CF-05): `GET /experiments/templates` lists the published templates, readable by every user. Five
-are predefined (migration 012: solver benchmarking, configurability analysis, variability metrics of a model,
+are predefined (migrations 012 and 013: solver benchmarking, configurability analysis, variability metrics of a model,
 operational context comparison, reproducibility check); they have no project, no owner and no models, so no one
-can change them, and their solver settings name no version. A researcher publishes their own with
+can change them; their solver settings name no version and take the time limit of the translator (`timeOut` 180 s). A researcher publishes their own with
 `POST /experiments/:id/publish/template`. The interface applies a template to the creation form and sends
 `templateId` and `templateVersion` with `POST /experiments`: the experiment records the template as its origin
 (`clonedFrom`); a published benchmark can be applied the same way. A template that no longer exists or is no
@@ -147,7 +147,7 @@ outcome.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `LAB_RUN_CONCURRENCY` | 4 | scenario runs at the same time |
+| `LAB_RUN_CONCURRENCY` | 4 | runs at the same time; the scenario runs of a run execute one after the other. The others wait as `pending`. Production sets 1: the translator has one CPU, and its 180 s are elapsed time, so two runs at once would change each other's times and limits |
 | `LAB_RUN_MAX_RETRIES` | 2 | retries of a transient failure (LAB-RUN-06) |
 | `LAB_RUN_RETRY_DELAY_MS` | 1000 | wait before a retry |
 | `LAB_RUN_POLL_INTERVAL_MS` | 500 | how often a job is polled |

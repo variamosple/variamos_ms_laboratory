@@ -34,9 +34,9 @@ marked **open**.
 | `DB_SSL` | `false` in production | `true` (the default) encrypts without checking the certificate; the platform's PostgreSQL has no TLS. Any other value stops the service |
 | `VARIAMOS_PUBLIC_KEY_PATH` | yes | public key of the platform session (`@variamosple/variamos-security`), mounted as a file. The service only checks sessions: it needs no private key |
 | `LAB_CORS_ORIGINS` | no | origins allowed to call the service with the session cookie; by default the platform and the local servers of the interface (README) |
-| `LAB_RUN_*` | defaults in the README | invalid values stop the service |
-| `LAB_REASONING_GATEWAY` | `mock` | `mock` marks every result simulated; `semantic_translator` runs real solvers |
-| `LAB_SEMANTIC_TRANSLATOR_URL` | with `semantic_translator` | the `/query` endpoint of the VariaMos semantic translator; the service does not start without it |
+| `LAB_RUN_*` | `LAB_RUN_CONCURRENCY` 1 in production, else the defaults of the README | invalid values stop the service |
+| `LAB_REASONING_GATEWAY` | `semantic_translator` in production | `mock`, the default, marks every result simulated; `semantic_translator` runs real solvers |
+| `LAB_SEMANTIC_TRANSLATOR_URL` | with `semantic_translator` | the `/query` endpoint of the VariaMos semantic translator, `http://semantic_translator:5000/query` in production (Docker network, not the platform proxy); the service does not start without it |
 | `LAB_NOTIFICATION_GATEWAY` | `mock` | only the mock exists |
 
 ## 3. Images and server
@@ -112,7 +112,7 @@ marked **open**.
 - [ ] The workflows check it: `GET /variamos_ms_laboratory/health` answers `"status": "ok"` within 5 minutes, and
       `/variamos_laboratory/` answers 200 with the page of this build and its main script. `/health` does not
       say when the service started, so the backend check cannot tell the new container from the previous one.
-- [ ] `GET /health` answers 200 with `{"status": "ok", "gateways": {"reasoning": "mock", "notifications": "mock"}}`;
+- [ ] `GET /health` answers 200 with `{"status": "ok", "gateways": {"reasoning": "semantic_translator", "notifications": "mock"}}`;
       503 when the database is unreachable. The start-up log names the same gateways.
 - [ ] `npm run migrate` reports nothing left to apply.
 - [ ] Signed in without `laboratory::access`: no Laboratory tab, and the backend answers 403.
