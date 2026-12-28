@@ -1,7 +1,7 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { generateKeyPairSync } from "crypto";
+import { generateKeyPairSync, sign } from "crypto";
 import request from "supertest";
 
 // No mock: the real VariaMos session middleware, with a key pair made for the test.
@@ -36,17 +36,32 @@ const user = {
 // Other permissions, even the Administrator role, do not open the Laboratory
 const outsider = { ...user, roles: ["Administrator"], permissions: ["admin::projects::query"] };
 
+const b64url = (value: unknown) =>
+  Buffer.from(typeof value === "string" ? value : JSON.stringify(value)).toString("base64url");
+
+/** Signs a session JWT directly with RS256 (for expired tokens and key rotation tests). */
+function signSessionJwt(sessionUser = user, keyPem = privateKey, expiresInSeconds = 300) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64url({ alg: "RS256", typ: "JWT" });
+  const payload = b64url({
+    sub: sessionUser.id,
+    name: sessionUser.name,
+    userName: sessionUser.user,
+    email: sessionUser.email,
+    roles: sessionUser.roles,
+    permissions: sessionUser.permissions,
+    iss: "variamos_ms_admin",
+    aud: ["variamos-platform", "localhost"],
+    iat: now,
+    exp: now + expiresInSeconds,
+  });
+  const signature = sign("RSA-SHA256", Buffer.from(`${header}.${payload}`), keyPem).toString("base64url");
+  return `${header}.${payload}.${signature}`;
+}
+
 /** A token signed like the Administration module signs them. */
-async function tokenFor(sessionUser = user, expiresInSeconds?: number) {
-  const previous = process.env.VARIAMOS_JWT_EXP_IN_SECONDS;
-  if (expiresInSeconds !== undefined) process.env.VARIAMOS_JWT_EXP_IN_SECONDS = String(expiresInSeconds);
-  try {
-    return String(await createJwt(sessionUser));
-  } finally {
-    // Assigning undefined would store the string "undefined"
-    if (previous === undefined) delete process.env.VARIAMOS_JWT_EXP_IN_SECONDS;
-    else process.env.VARIAMOS_JWT_EXP_IN_SECONDS = previous;
-  }
+async function tokenFor(sessionUser = user) {
+  return String(await createJwt(sessionUser));
 }
 
 beforeAll(async () => {
@@ -81,9 +96,29 @@ describe("VariaMos session (LAB-NF-05)", () => {
   });
 
   test("an expired token is refused", async () => {
-    const expired = await tokenFor(user, -60);
+    const expired = signSessionJwt(user, privateKey, -60);
     const response = await request(app).get("/experiments").set("Authorization", `Bearer ${expired}`);
     expect(response.status).toBe(401);
+  });
+
+  test("a token signed with the previous RSA key is accepted during rotation", async () => {
+    const previousPair = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const prevPath = path.join(keyDir, "previous-public.pem");
+    fs.writeFileSync(prevPath, previousPair.publicKey);
+    process.env.VARIAMOS_PREVIOUS_PUBLIC_KEY_PATH = prevPath;
+    try {
+      await initKeyStore();
+      const fromPrevious = signSessionJwt(user, previousPair.privateKey, 300);
+      const response = await request(app).get("/experiments").set("Authorization", `Bearer ${fromPrevious}`);
+      expect(response.status).toBe(200);
+    } finally {
+      delete process.env.VARIAMOS_PREVIOUS_PUBLIC_KEY_PATH;
+      await initKeyStore();
+    }
   });
 
   test("the token is accepted from the Authorization header and from the authToken cookie", async () => {

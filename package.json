@@ -33,7 +33,7 @@
     "typescript": "^4.9.5"
   },
   "dependencies": {
-    "@variamosple/variamos-security": "^0.0.14",
+    "@variamosple/variamos-security": "^0.4.0",
     "ajv": "^8.6.0",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
